@@ -59,6 +59,63 @@ function nativeToolUseId(id: string): string {
 }
 
 export function prepareMessages(messages: Message[], model: Model<any>): Message[] {
+  return closeToolCalls(normalizeForeignMessages(messages, model));
+}
+
+/**
+ * Like pi-ai's transformMessages: skip errored or aborted assistant turns and
+ * answer tool calls left without results, because Anthropic rejects a
+ * `tool_use` that is not followed immediately by its `tool_result`.
+ */
+function closeToolCalls(messages: Message[]): Message[] {
+  const result: Message[] = [];
+  const held: Message[] = [];
+  let pending: Array<{ id: string; name: string }> = [];
+  const answered = new Set<string>();
+  const close = () => {
+    for (const call of pending) {
+      if (answered.has(call.id)) continue;
+      result.push({
+        role: "toolResult",
+        toolCallId: call.id,
+        toolName: call.name,
+        content: [{ type: "text", text: "No result provided" }],
+        isError: true,
+        timestamp: Date.now(),
+      });
+    }
+    pending = [];
+    answered.clear();
+    result.push(...held);
+    held.length = 0;
+  };
+
+  for (const message of messages) {
+    if (message.role === "toolResult") {
+      if (pending.some((call) => call.id === message.toolCallId) && !answered.has(message.toolCallId)) {
+        answered.add(message.toolCallId);
+        result.push(message);
+      }
+      continue;
+    }
+    if (message.role === "system" && pending.length > 0) {
+      held.push(message);
+      continue;
+    }
+    close();
+    if (message.role === "assistant") {
+      if (message.stopReason === "error" || message.stopReason === "aborted") continue;
+      pending = message.content.flatMap((block) =>
+        block.type === "toolCall" ? [{ id: block.id, name: block.name }] : [],
+      );
+    }
+    result.push(message);
+  }
+  close();
+  return result;
+}
+
+function normalizeForeignMessages(messages: Message[], model: Model<any>): Message[] {
   const toolCallIds = new Map<string, string>();
   return messages.map((message) => {
     if (message.role === "toolResult") {
@@ -138,10 +195,14 @@ function imageBlock(block: ImageContent): Record<string, unknown> {
 }
 
 function userContent(content: string | (TextContent | ImageContent)[]): unknown[] {
-  if (typeof content === "string") return content ? [{ type: "text", text: sanitizeSurrogates(content) }] : [];
-  return content.map((block) =>
-    block.type === "text" ? { type: "text", text: sanitizeSurrogates(block.text) } : imageBlock(block),
-  );
+  if (typeof content === "string") return content.trim() ? [{ type: "text", text: sanitizeSurrogates(content) }] : [];
+  // Anthropic rejects blank text blocks, and Claude Code drops them before
+  // sending, so an image-only message with an empty caption must omit it.
+  return content
+    .filter((block) => block.type !== "text" || block.text.trim())
+    .map((block) =>
+      block.type === "text" ? { type: "text", text: sanitizeSurrogates(block.text) } : imageBlock(block),
+    );
 }
 
 function toolResultContent(message: ToolResultMessage): string | unknown[] {

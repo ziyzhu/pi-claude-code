@@ -304,3 +304,53 @@ test("normalizes foreign tool call ids and drops foreign reasoning before replay
   assert.equal((frames[2]?.message.content[0] as { tool_use_id: string }).tool_use_id, toolUse[1]!.id);
   assert.deepEqual(messages, original);
 });
+
+test("drops blank text beside an image in user messages", () => {
+  const frames = prepareFrames([
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "" },
+        { type: "image", mimeType: "image/png", data: "AAAA" },
+      ],
+      timestamp: 1,
+    },
+  ]);
+  assert.deepEqual(
+    frames[0]!.message.content.map((block) => (block as { type: string }).type),
+    ["image"],
+  );
+});
+
+test("drops aborted tool calls and closes orphaned ones before replay", () => {
+  const model = { id: "sonnet", api: "test", provider: "claude-code" } as Model<any>;
+  const assistant = (id: string, stopReason: AssistantMessage["stopReason"]): AssistantMessage => ({
+    role: "assistant",
+    api: "test",
+    provider: "claude-code",
+    model: "sonnet",
+    content: [{ type: "toolCall", id, name: "read", arguments: {} }],
+    usage,
+    stopReason,
+    timestamp: 1,
+  });
+  const messages: Message[] = [
+    { role: "user", content: "first", timestamp: 1 },
+    assistant("orphan", "toolUse"),
+    { role: "system", content: "update", timestamp: 2 },
+    { role: "user", content: "second", timestamp: 3 },
+    assistant("aborted", "aborted"),
+    { role: "user", content: "third", timestamp: 4 },
+  ];
+  const prepared = prepareMessages(messages, model);
+  assert.deepEqual(
+    prepared.map((message) => message.role),
+    ["user", "assistant", "toolResult", "system", "user", "user"],
+  );
+  const frames = prepareFrames(prepared);
+  const toolUses = frames.flatMap((frame) =>
+    frame.message.content.filter((block) => (block as { type: string }).type === "tool_use"),
+  );
+  assert.equal(toolUses.length, 1);
+  assert.equal((frames[2]?.message.content[0] as { tool_use_id: string }).tool_use_id, "orphan");
+});
